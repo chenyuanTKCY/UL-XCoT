@@ -1,0 +1,3 @@
+[submodule "hidden_vllm"]
+	path = hidden_vllm
+	url = https://github.com/chenyuanTKCY/vllm.git

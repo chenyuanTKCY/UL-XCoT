@@ -1,0 +1,119 @@
+########################################################################
+#
+# @author : Chenyuan Zhang
+# @when : Winter Semester 2025/2026
+# @where : Harbin Institute of Technology
+# @title : File Processor
+# @component: utils
+# @file : file_processer.py
+#
+########################################################################
+
+from utils.settings import require, settings
+from typing import List, Tuple, Optional
+from utils.config import polymath_LANG_LIST, language_sample_dir, mmlu_LANG_LIST
+import os
+import sys
+import pickle
+
+
+def read_file(file_path: str)->str:
+    with open(file_path, 'r') as f:
+        return f.read()
+    return ""
+
+
+def read_file_line_by_line(lang_id:int, file_path: str, encoding: str = 'utf-8')->dict:
+    input_data = []
+    with open(file_path, 'r', encoding=encoding) as f:
+        for line in f:
+            data = line.strip().split("\t")
+            try:
+                if len(data) >= 3 and len(data[0]) < settings["id_length_limit"]:
+                    input_data.append({"lang_id": lang_id, "text": data[1], "answer": data[2]})
+                else:
+                    input_data.append({"lang_id": lang_id, "text": data[0], "answer": data[1]})
+            except Exception as e:
+                print(e)
+                continue
+        return input_data
+    return ""
+
+def read_allfiles_in_dir_byline(dir_path: str, file_format: str)->List[str]:
+    all_result = read_allfiles_in_dir(dir_path, file_format)
+    result = []
+    # problem_n , lang_n, 1
+    for line in range(len(all_result[1])):
+        temp_result = []
+        for lang in range(len(all_result)):
+            temp_result.append([all_result[lang][line]])
+        result.append(temp_result)
+
+    return result
+
+def read_pkl_file(file_path: str)->Optional[object]:
+    with open(file_path, 'rb') as f:
+        return pickle.load(f)
+    return None
+
+def read_allfiles_in_dir(dir_path: str, file_format: str)->List[str]:
+    all_result = []
+    for idx, filename in enumerate(sorted(os.listdir(dir_path))):
+        if filename.endswith(file_format):
+            file_path = os.path.join(dir_path, filename)
+            content = read_file_line_by_line(idx, file_path)
+            all_result.append(content)
+    return all_result
+
+
+def _read_svd_validation(languages):
+    path = require("svd_validation_path")
+    if "{lang}" not in path:
+        raise ValueError("svd_validation_path must include {lang}")
+    return [
+        read_file_line_by_line(lang_id, path.format(lang=lang))
+        for lang_id, lang in enumerate(languages)
+    ]
+
+
+def read_polymath(mode:str = "sample", diff:str = settings["query_diff"], translate_to_en:bool = False):
+    if mode == "sample":
+        return _read_svd_validation(polymath_LANG_LIST)
+    elif mode == "translate":
+        language_all_sample = {}
+        for diff_d, diff_level in enumerate(["low", "medium", "high", "top"]):
+            language_sample = []
+            for lang_id, lang_name in enumerate(polymath_LANG_LIST):
+                file_path = language_sample_dir + f"/{lang_name}/{diff_level}.tsv"
+                language_matrix_set = read_file_line_by_line(lang_id, file_path)
+                language_sample.append(language_matrix_set)
+            language_all_sample[diff_level] = language_sample
+        return language_all_sample
+    else:
+        language_all_query_set = []
+        for lang_id, lang_name in enumerate(polymath_LANG_LIST):
+            file_path = language_sample_dir + f"/{lang_name}/{diff}.tsv"
+            language_query_set = read_file_line_by_line(lang_id, file_path)
+            if mode == "sample_single":
+                new_language_query_set = [row for row in language_query_set]
+            else:
+                new_language_query_set = [[row] for row in language_query_set]
+            language_all_query_set.append(new_language_query_set)
+        transposed = [list(row) for row in zip(*language_all_query_set)]
+        return transposed
+
+def read_MMLU(mode:str = "sample"):
+    if mode == "sample":
+        return _read_svd_validation(mmlu_LANG_LIST)
+    else:
+        language_all_query_set = []
+        for lang_id, lang_name in enumerate(mmlu_LANG_LIST):
+            file_path = "dataset/MMLU-ProX-Lite_2col_tsv_by_lang" + f"/{lang_name}/test.tsv"
+            language_query_set = read_file_line_by_line(lang_id, file_path)
+            if mode == "sample_single":
+                new_language_query_set = [row for row in language_query_set]
+            else:
+                new_language_query_set = [[row] for row in language_query_set]
+            language_all_query_set.append(new_language_query_set)
+        transposed = [list(row) for row in zip(*language_all_query_set)]
+        return transposed
