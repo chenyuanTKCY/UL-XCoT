@@ -1,0 +1,10 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+outputs/
+results/
+*.jsonl
+accuracy*.txt
+cost_*.txt

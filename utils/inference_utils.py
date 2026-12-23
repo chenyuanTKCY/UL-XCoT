@@ -1,0 +1,379 @@
+########################################################################
+#
+# @author : Chenyuan Zhang
+# @when : Winter Semester 2025/2026
+# @where : Harbin Institute of Technology
+# @title : Multilingual Efficient Inference
+# @component: utils
+# @file : inference_utils.py
+#
+########################################################################
+
+from .settings import settings
+import torch
+import time
+import math
+import pickle
+import threading
+import json
+import os
+import numpy as np
+from .config  import polymath_output_path, polymath_LANG_DICT, polymath_LANG_NOTE_DICT
+from .early_stop import VoteManager, ConfPerReqLogitsProcessor, LogicObject
+from typing import Optional, List, Tuple, Union, Dict
+from collections import defaultdict
+from queue import Queue
+from threading import Thread, Lock, Barrier
+from openai import OpenAI
+from scipy.linalg import svd
+from abc import ABC, abstractmethod
+
+from transformers import AutoModelForCausalLM, AutoTokenizer
+from tqdm import tqdm
+
+#--------------------------------------------------------------#
+import copy
+from vllm import LLM, SamplingParams
+from typing import Any
+from .synthesis_output import SynthesisOutput
+#--------------------------------------------------------------#
+
+
+class ModelInference():
+    '''
+        This class is used to handle the model inference for multilingual tasks
+    '''
+    def __init__(self,
+                model: str,
+                output: str,
+                temperature: float = settings["temperature"],
+                top_p: float = settings["top_p"],
+                language_dict: Dict = None,
+                **vllm_kwargs) -> None:
+        self.model = model
+        self.lang_dict = language_dict
+        self.output = output
+        self.temperature = temperature
+        self.top_p = top_p
+        self.model_name = model
+        self.vllm_kwargs = vllm_kwargs
+        self.tokenizer = AutoTokenizer.from_pretrained(model, trust_remote_code=True)
+
+        # Initialize vLLM
+        default_kwargs = {
+            "tensor_parallel_size": len(os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")),
+            "enable_prefix_caching": True,
+            "trust_remote_code": True,
+            "use_v2_block_manager":True,
+            "enforce_eager": True,
+        }
+        default_kwargs.update(vllm_kwargs)
+
+        llm_init_start = time.time()
+        self.llm = LLM(model=model, **default_kwargs)
+        llm_init_time = time.time() - llm_init_start
+
+        # Initialize tokenizer
+        tokenizer_init_start = time.time()
+        self.tokenizer = AutoTokenizer.from_pretrained(model, trust_remote_code=True)
+        tokenizer_init_time = time.time() - tokenizer_init_start
+
+        # Store initialization times
+        self.init_times = {
+            'llm_init_time': llm_init_time,
+            'tokenizer_init_time': tokenizer_init_time
+        }
+
+
+    def inference(self, language_query_set: List = None,
+                  sampled_set: List = None, ms_components: List = None,
+                  gamma_components: List =None, mode:str = "ours", diff:str = settings["query_diff"],
+                  group_id:int = 0, max_token_nums: int = settings["max_token_nums"], lamda: float = settings["lamda"], seed: int = settings["seed"], prune_ratio: float = settings["prune_ratio"], window_size_scaling: int = settings["window_size_scaling"], sampling_size:int = settings["sampling_size"], dataset:str = "polymath"):
+
+        for lang_id, queries in tqdm(enumerate(language_query_set),
+                                    total=len(language_query_set),
+                                    desc="Processing language queries"):
+                for query_id, queries_sample in tqdm(enumerate(queries),
+                                                    total=len(queries),
+                                                    desc="Processing language query"):
+                    self._inference(
+                        query_id=query_id,
+                        lang_id=lang_id,
+                        queries=queries_sample,
+                        ms_component=ms_components,
+                        gamma_component=gamma_components,
+                        mode=mode,
+                        diff=diff,
+                        group_id=group_id,
+                        max_token_nums=max_token_nums,
+                        lamda=lamda,
+                        seed=seed,
+                        prune_ratio=prune_ratio,
+                        window_size_scaling=window_size_scaling,
+                        sampling_size=sampling_size,
+                        dataset = dataset
+                    )
+
+
+    def _inference(self,
+                   query_id: int,
+                   lang_id: int, queries,
+                   ms_component=None,
+                   gamma_component=None,
+                   mode="ours",
+                   diff=settings["query_diff"],
+                   group_id = 0,
+                   sampling_params: Optional[SamplingParams] = None,
+                   max_token_nums: int = settings["max_token_nums"],
+                   lamda: float = settings["lamda"],
+                   seed: int = settings["seed"],
+                   prune_ratio: float = settings["prune_ratio"],
+                   window_size_scaling: float = settings["window_size_scaling"],
+                   sampling_size: int = settings["sampling_size"],
+                   dataset: str = "polymath"
+                   ):
+        """
+        Main entry point for inference.
+
+        Args:
+            query_id (int): Identifier for current inference batch.
+            queries (List): Query list with language IDs and text.
+            ms_component (List): Middle-space components.
+            gamma_component (List): Gamma components per language.
+        """
+
+
+        prompts, sample_lang_ids, messages = self._prepare_inputs(queries, diff, mode, dataset)
+        total_start_time = time.time()
+        # step 1: Prepare inputs
+        budget = len(prompts)
+        manager = VoteManager(sampling_size=budget)
+        # Create output object
+        output = SynthesisOutput()
+        output.mode = mode
+        output.llm_init_time = self.init_times['llm_init_time']
+        output.tokenizer_init_time = self.init_times['tokenizer_init_time']
+        output.config = {
+            "model": self.model_name,
+            "mode": mode,
+        }
+        if mode == "ours" or mode == "ablation_top_k" or mode == "stbon" or mode == "SC_mo":
+            sampling_params = SamplingParams(
+                temperature=self.temperature,
+                top_p=self.top_p,
+                max_tokens=max_token_nums,
+                logits_processors=[
+                    ConfPerReqLogitsProcessor(
+                        sampling_size=budget,
+                        manager=manager,
+                        eos_token_id=sampling_params.eos_token_id if sampling_params else self.tokenizer.eos_token_id,
+                        window_size_scaling=window_size_scaling,
+                        seed=seed,
+                        prune_ratio=prune_ratio,
+                        logicobject=LogicObject(ms_components=ms_component, gamma_components=gamma_component,lamda=lamda)
+                    )
+                ],
+            )
+        else:
+            sampling_params = SamplingParams(
+                temperature=self.temperature,
+                top_p=self.top_p,
+                max_tokens=max_token_nums,
+            )
+
+        # Generate all traces at once
+        generation_start = time.time()
+        vllm_outputs = self.llm.generate(prompts, sampling_params)
+        output.generation_time = time.time() - generation_start
+
+        # Process results
+        processing_start = time.time()
+
+        def process_batch_results_offline(batch_outputs,  manager) -> Dict[str, Any]:
+            """Process batch results from vLLM for offline mode"""
+            question_outputs = []
+            for output_list in batch_outputs:
+                question_outputs += output_list.outputs
+            # Process all traces for this question
+            traces = []
+            total_tokens = 0
+
+            for seq_id, output in enumerate(question_outputs):
+
+                trace_data = process_output_offline(output, seq_id, manager.is_early_stop[seq_id], query_id)
+                traces.append(trace_data)
+                total_tokens += trace_data["num_tokens"]
+
+            return {
+                'traces': traces,
+                'total_tokens': total_tokens,
+                'num_traces': len(traces)
+            }
+
+        def process_output_offline(output, seq_id: int, is_seq_early_stop, query_id) -> Dict[str, Any]:
+            """Process a single vLLM output for offline mode"""
+            text = output.text
+            if not is_seq_early_stop:
+                self.save_result(
+                text = text,
+                messages = messages,
+                diff = diff,
+                lang_id = lang_id,
+                group_id= group_id,
+                query_id= query_id,
+                queries = queries,
+                lang_ids = sample_lang_ids,
+                i = seq_id)
+            token_ids = output.token_ids
+
+
+            return {
+                "stop_reason": output.finish_reason,
+                "text": text,
+                "token_ids": token_ids,
+                "num_tokens": len(token_ids) if token_ids else 0,
+            }
+        processed_results = process_batch_results_offline(vllm_outputs,  manager)
+        output.all_traces = processed_results['traces']
+        output.total_tokens = processed_results['total_tokens']
+        output.total_traces_count = len(output.all_traces)
+        output.avg_tokens_per_trace = output.total_tokens / output.total_traces_count if output.total_traces_count > 0 else 0
+
+
+        output.processing_time = time.time() - processing_start
+
+        output.total_time = time.time() - total_start_time
+        self.save_latent(output, diff, group_id, query_id, lang_id, manager, mode)
+
+
+    def _prepare_inputs(self, queries, diff, mode, dataset):
+
+        step_num = settings["step_num"]
+        if isinstance(step_num, dict):
+            step_num = step_num[diff]
+        texts = []
+        sample_lang_ids = []
+        messages = []
+        if mode == "raw":
+            for i, query in enumerate(queries):
+                lang_name_contraction = list(self.lang_dict.keys())[int(query['lang_id'])]
+                # Construct the system instruction
+                instruction = f"""
+                {query['text']}
+                {polymath_LANG_NOTE_DICT[lang_name_contraction]}
+                """
+                # Apply chat template
+                message = [{"role": "user", "content": instruction}]
+                text = self.tokenizer.apply_chat_template(message, tokenize=False, add_generation_prompt=True, reasoning_effort=settings["reasoning_effort"])
+                texts.append(text)
+                sample_lang_ids.append(int(query['lang_id']))
+                messages.append(message)
+        else:
+
+            for i, query in enumerate(queries):
+                lang_name = list(self.lang_dict.values())[int(query['lang_id'])]
+
+                # Construct the system instruction
+                if dataset == "polymath":
+                    instruction = f"""
+                    You are an expert in mathematical / geometric reasoning reasoning.
+                    Think strictly in {lang_name}. Do not use any other language.
+
+                    FORMAT:
+                    <think>
+                    Step 1: ...
+                    Step 2: ...
+                    ...
+                    Step N: ...
+                    </think>
+                    $\\boxed{"FINAL_ANSWER"}$
+
+                    HARD RULES:
+                    1) All intermediate reasoning MUST be inside a single <think>...</think> block, written only in {lang_name}.
+                    2) At most {step_num} numbered steps. Be concise and avoid repetition.
+                    3) Outside </think> you may output ONE line only: a single LaTeX boxed answer in the form $\\boxed{...}$.
+                    4) Do NOT restate the problem. Do NOT add any explanation, comments, or extra text after the boxed answer.
+                    5) If the result is an expression, keep it simplified. If numeric, give an exact value when possible.
+
+                    QUESTION:
+                    {query['text']}
+
+                    NOTES:
+                    - Use standard math notation. Keep symbols/variables as-is.
+                    - If you reach a conclusion early, stop immediately and output the boxed answer.
+
+                    Note: Please put the final answer in the $\\boxed{{}}$ format.
+                    """
+                elif dataset == "MMLU":
+                    instruction = f"""
+                    You are a careful expert problem solver.
+
+                    LANGUAGE:
+                    - Write all intermediate work strictly in {lang_name}. Do not use any other language.
+
+                    OUTPUT FORMAT (follow exactly):
+                    <think>
+                    Step 1: ...
+                    Step 2: ...
+                    </think>
+                    $\\boxed{{X}}$
+
+                    HARD RULES:
+                    1) Put ALL intermediate work inside a single <think>...</think> block (only {lang_name}).
+                    2) Use at most {step_num} steps. Write only key computations/checks, no extra explanations.
+                    3) After </think>, output EXACTLY ONE line: $\\boxed{{X}}$ where X is one letter A–J. No other text, no blank lines.
+                    4) Do NOT restate the problem or options.
+                    5) You MUST always include the <think> block (at least Step 1), even if you conclude early.
+                    6) If the problem is ambiguous or missing info, choose the best option using the most consistent interpretation.
+
+                    PROCEDURE (inside <think>):
+                    - Identify what is being asked.
+                    - Compute/derive the result.
+                    - Compare against the options and select the single best letter.
+
+                    QUESTION:
+                    {query['text']}
+                    """
+
+                # Apply chat template
+                message = [{"role": "user", "content": instruction}]
+                text = self.tokenizer.apply_chat_template(message, tokenize=False, add_generation_prompt=True)
+                texts.append(text)
+                sample_lang_ids.append(int(query['lang_id']))
+                messages.append(message)
+
+
+        return texts, sample_lang_ids, messages
+
+
+    def save_result(self, text:str, messages:str, diff:str, lang_id:int, group_id:int, query_id:int, queries:List, lang_ids:List, i:int):
+        save_res = [messages[i]] + [{"role": "assistant", "content": text}]
+        file_path = os.path.join(self.output, f"{diff}", f"{lang_id}", f"{group_id}.jsonl")
+        dir_path = os.path.dirname(file_path)
+        os.makedirs(dir_path, exist_ok=True)
+
+        with open(file_path, "a", encoding="utf8") as file:
+            file.write(json.dumps({"query_id": query_id, "sample_lang_id":lang_ids[i], "message": save_res, "origin": queries[i]}, ensure_ascii=False)+"\n")
+
+
+    def save_latent(self, output, diff, group_id, query_id, lang_id, manager, mode):
+        data_to_save = {
+            'query_id': query_id,
+            'all_latency': output.generation_time,
+            'all_token_lengths': output.total_tokens,
+            'no_divergency_step': manager.no_divergency_step,
+            'divergency_step': manager.divergency_step,
+        }
+        if mode == "self_consistency" or mode == "self_consistency_acc" or mode == "CLSP_acc":
+            output_file = os.path.join(
+                self.output + f"{diff}/",
+                f"inference_data_all_{group_id}.jsonl"
+            )
+        else:
+            output_file = os.path.join(
+                self.output + f"{diff}/{lang_id}/",
+                f"inference_data_all_{group_id}.jsonl"
+            )
+        os.makedirs(os.path.dirname(output_file), exist_ok=True)
+        with open(output_file, 'a', encoding='utf-8') as f:
+            f.write(json.dumps(data_to_save, ensure_ascii=False) + "\n")
